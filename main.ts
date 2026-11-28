@@ -10,12 +10,13 @@
 // The dashboard is a static page, no framework and no network:
 // dashboard/index.html, dashboard/app.css and dashboard/app.js read the
 // zz-data.js this program writes beside them. The model is the entry's own:
-// a hierarchical comparable multiple (category, then family, then global)
-// computed from the snapshot at runtime, a token odds from the peers' own
-// launch record, and a farm verdict that follows from the odds and the
-// break-even farmer share. Every value term is kept or dropped on two
-// held-out tests at runtime, and the dashboard reports the table. No
-// protocol name is ever special-cased.
+// a fitted size curve (log market cap on log TVL) computed from the
+// snapshot's tokened protocols at runtime, a token odds from a logistic
+// fit on the peers' own launch record, and a farm verdict that follows
+// from the row's expected net per hour. The size curve is chosen over
+// the flat and family multiples on two held-out tests at runtime, and
+// the dashboard reports the ladder. No protocol name is ever
+// special-cased.
 //
 // The program runs twice and both runs write the same bytes: no wall-clock
 // time, no unseeded randomness, no network, and every sort has a
@@ -27,7 +28,7 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ALL_TERMS_ON, MODEL, MODEL_VERSION, VERDICT_RULE, boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { FARM_SCENARIO_DEFAULT, MODEL, MODEL_VERSION, VERDICT_RULE, boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
 import type { BoardRow, IntervalMultipliers, RadarData, Snapshot } from './lib/model.ts';
 import { DOSSIER_SCHEMA, buildDossier, canonicalJson } from './vendor/makefun-board.ts';
 
@@ -81,6 +82,15 @@ function minimalRadar(asOf: string, source: string, floorUsd: number): RadarData
     floor_usd: floorUsd,
     model: MODEL,
     model_version: MODEL_VERSION,
+    size_curve: { intercept: 0, slope: 0, r2: 0, n: 0 },
+    backtest: [],
+    odds_eval_random: { base_brier: 0, cohort_brier: 0, logit_brier: 0, base_right: 0, cohort_right: 0, logit_right: 0, test_n: 0 },
+    odds_eval_temporal: { base_brier: 0, cohort_brier: 0, logit_brier: 0, base_right: 0, cohort_right: 0, logit_right: 0, test_n: 0 },
+    odds_method: 'cohort',
+    odds_record: [],
+    farm_scenario: FARM_SCENARIO_DEFAULT,
+    trades: [],
+    seal: '00000000',
     global_multiple: 0,
     comparables: {},
     families: {},
@@ -91,11 +101,9 @@ function minimalRadar(asOf: string, source: string, floorUsd: number): RadarData
     live_size: 0,
     median_implied_value: 0,
     median_token_odds: 0,
-    level_counts: { category: 0, family: 0, global: 0 },
+    level_counts: { curve: 0 },
     verdict_counts: { 'Farm now': 0, Watch: 0, Skip: 0 },
     verdict_rule: VERDICT_RULE,
-    active_terms: ALL_TERMS_ON,
-    term_tests: [],
     interval: NEUTRAL_INTERVAL,
     ledger: { groups: [], total: 0 },
     rows: [],
@@ -228,6 +236,12 @@ function writeFallback(): void {
   makeReadable(out);
 }
 
+/** The random-split Brier scores as three short numbers for the stdout line. */
+function oddsEvalSummary(radar: RadarData): { base: string; cohort: string; logit: string } {
+  const e = radar.odds_eval_random;
+  return { base: e.base_brier.toFixed(3), cohort: e.cohort_brier.toFixed(3), logit: e.logit_brier.toFixed(3) };
+}
+
 function main(): void {
   const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
   fallbackSnapshot = snapshot;
@@ -272,20 +286,15 @@ function main(): void {
   makeReadable(out);
 
   const atFloor = board.filter((r) => r.implied_value_usd === MODEL.value_floor).length;
-  const keptTerms = Object.entries(radar.active_terms)
-    .filter(([, on]) => on)
-    .map(([t]) => t)
-    .join(', ');
-  const droppedTerms = Object.entries(radar.active_terms)
-    .filter(([, on]) => !on)
-    .map(([t]) => t)
-    .join(', ');
+  const chosen = radar.backtest.find((b) => b.kept);
+  const curve = radar.size_curve;
+  const ev = oddsEvalSummary(radar);
   process.stdout.write(
     `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-      `token radar: global comparable multiple ${radar.global_multiple}, age quartiles q25=${radar.age_quartiles.q25}d q75=${radar.age_quartiles.q75}d q95=${radar.age_quartiles.q95}d, ${atFloor} rows at the $${MODEL.value_floor.toLocaleString('en-US')} value floor\n` +
-      `token radar: intervals P25 x${radar.interval.p25.toFixed(3)} - P75 x${radar.interval.p75.toFixed(3)} from ${radar.interval.loo_n} LOO residuals, walk-forward P25-P75 coverage ${(radar.interval.walkforward.p25_p75_coverage * 100).toFixed(1)}% on ${radar.interval.walkforward.test_n} newer listings; ledger ${radar.ledger.total} protocols in ${radar.ledger.groups.length} groups\n` +
-      `token radar: comparables by level category ${radar.level_counts.category} / family ${radar.level_counts.family} / global ${radar.level_counts.global}, median token odds ${(radar.median_token_odds * 100).toFixed(0)}%, verdicts Farm now ${radar.verdict_counts['Farm now']} / Watch ${radar.verdict_counts.Watch} / Skip ${radar.verdict_counts.Skip}\n` +
-      `token radar: held-out tests kept ${keptTerms || 'nothing'} and dropped ${droppedTerms || 'nothing'}\n` +
+      `token radar: size curve ln(mcap) = ${curve.intercept.toFixed(4)} + ${curve.slope.toFixed(4)} ln(TVL), R² ${curve.r2.toFixed(3)}, n=${curve.n}; global comparable multiple ${radar.global_multiple}, age quartiles q25=${radar.age_quartiles.q25}d q75=${radar.age_quartiles.q75}d q95=${radar.age_quartiles.q95}d, ${atFloor} rows at the $${MODEL.value_floor.toLocaleString('en-US')} value floor\n` +
+      `token radar: backtest kept ${chosen?.method ?? 'nothing'} — LOO median miss ${chosen?.loo_miss.toFixed(2)}x, walk-forward ${chosen?.wf_miss.toFixed(2)}x; intervals P25 x${radar.interval.p25.toFixed(3)} - P75 x${radar.interval.p75.toFixed(3)} from ${radar.interval.loo_n} LOO residuals, walk-forward P25-P75 coverage ${(radar.interval.walkforward.p25_p75_coverage * 100).toFixed(1)}% on ${radar.interval.walkforward.test_n} newer listings; ledger ${radar.ledger.total} protocols in ${radar.ledger.groups.length} groups\n` +
+      `token radar: odds ${radar.odds_method} — random split Brier base ${ev.base} / cohort ${ev.cohort} / logit ${ev.logit} on ${radar.odds_eval_random.test_n} test rows; median token odds ${(radar.median_token_odds * 100).toFixed(0)}%, verdicts Farm now ${radar.verdict_counts['Farm now']} / Watch ${radar.verdict_counts.Watch} / Skip ${radar.verdict_counts.Skip}\n` +
+      `token radar: seal ${radar.seal}, median implied (EV) $${radar.median_implied_value.toLocaleString('en-US')}\n` +
       `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'dashboard')} (${dashboardFiles.length} template files + zz-data.js), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
   );
 }
