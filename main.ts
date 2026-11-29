@@ -86,6 +86,10 @@ function minimalRadar(asOf: string, source: string, floorUsd: number): RadarData
     backtest: [],
     odds_eval_random: { base_brier: 0, cohort_brier: 0, logit_brier: 0, base_right: 0, cohort_right: 0, logit_right: 0, test_n: 0 },
     odds_eval_temporal: { base_brier: 0, cohort_brier: 0, logit_brier: 0, base_right: 0, cohort_right: 0, logit_right: 0, test_n: 0 },
+    odds_eval_10fold: { base_brier: 0, cohort_brier: 0, logit_brier: 0, base_right: 0, cohort_right: 0, logit_right: 0, test_n: 0 },
+    odds_10fold_wins: 0,
+    odds_ladder: [],
+    bootstrap: { curve_slope: 0, curve_slope_se: 0, curve_refits: 0, logit_terms: [], logit_refits: 0 },
     odds_method: 'cohort',
     odds_record: [],
     farm_scenario: FARM_SCENARIO_DEFAULT,
@@ -293,7 +297,8 @@ function main(): void {
     `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
       `token radar: size curve ln(mcap) = ${curve.intercept.toFixed(4)} + ${curve.slope.toFixed(4)} ln(TVL), R² ${curve.r2.toFixed(3)}, n=${curve.n}; global comparable multiple ${radar.global_multiple}, age quartiles q25=${radar.age_quartiles.q25}d q75=${radar.age_quartiles.q75}d q95=${radar.age_quartiles.q95}d, ${atFloor} rows at the $${MODEL.value_floor.toLocaleString('en-US')} value floor\n` +
       `token radar: backtest kept ${chosen?.method ?? 'nothing'} — LOO median miss ${chosen?.loo_miss.toFixed(2)}x, walk-forward ${chosen?.wf_miss.toFixed(2)}x; intervals P25 x${radar.interval.p25.toFixed(3)} - P75 x${radar.interval.p75.toFixed(3)} from ${radar.interval.loo_n} LOO residuals, walk-forward P25-P75 coverage ${(radar.interval.walkforward.p25_p75_coverage * 100).toFixed(1)}% on ${radar.interval.walkforward.test_n} newer listings; ledger ${radar.ledger.total} protocols in ${radar.ledger.groups.length} groups\n` +
-      `token radar: odds ${radar.odds_method} — random split Brier base ${ev.base} / cohort ${ev.cohort} / logit ${ev.logit} on ${radar.odds_eval_random.test_n} test rows; median token odds ${(radar.median_token_odds * 100).toFixed(0)}%, verdicts Farm now ${radar.verdict_counts['Farm now']} / Watch ${radar.verdict_counts.Watch} / Skip ${radar.verdict_counts.Skip}\n` +
+      `token radar: odds ${radar.odds_method} — random split Brier base ${ev.base} / cohort ${ev.cohort} / logit ${ev.logit} on ${radar.odds_eval_random.test_n} test rows; 10-fold Brier base ${radar.odds_eval_10fold.base_brier.toFixed(3)} / cohort ${radar.odds_eval_10fold.cohort_brier.toFixed(3)} / logit ${radar.odds_eval_10fold.logit_brier.toFixed(3)} on ${radar.odds_eval_10fold.test_n} rows, logit wins ${radar.odds_10fold_wins} of 10 folds; ladder ${radar.odds_ladder.map((l) => `${l.term} ${l.brier.toFixed(3)}`).join(' → ')}; bootstrap slope ${radar.bootstrap.curve_slope.toFixed(2)} ± ${radar.bootstrap.curve_slope_se.toFixed(2)} (${radar.bootstrap.curve_refits} refits), sign-holds ${radar.bootstrap.logit_terms.map((t) => `${t.term} ${Math.round(t.hold * 100)}%`).join(', ')} (${radar.bootstrap.logit_refits} refits)\n` +
+      `token radar: median token odds ${(radar.median_token_odds * 100).toFixed(0)}%, verdicts Farm now ${radar.verdict_counts['Farm now']} / Watch ${radar.verdict_counts.Watch} / Skip ${radar.verdict_counts.Skip}\n` +
       `token radar: seal ${radar.seal}, median implied (EV) $${radar.median_implied_value.toLocaleString('en-US')}\n` +
       `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'dashboard')} (${dashboardFiles.length} template files + zz-data.js), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
   );
