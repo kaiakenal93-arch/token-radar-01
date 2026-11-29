@@ -129,7 +129,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** The farm scenario: the ticket, the drop share, the horizon and the
  *  T-bill rate that the expected net is computed under. A null horizon
@@ -385,6 +385,28 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** One row of the odds ladder: a term added to the logit, its random-split
+ *  Brier score and called-right share, and whether the term is kept in the
+ *  board's model. The control row adds a feature that must not help —
+ *  another row's 7-day growth — so the ladder proves its own honesty. */
+export interface OddsLadderRow {
+  term: string;
+  brier: number;
+  right: number;
+  kept: boolean;
+}
+
+/** The bootstrap summaries: the size curve's slope with its standard
+ *  error over refits, and each logit term's sign-hold — the share of
+ *  refits where the coefficient keeps the full-fit sign. */
+export interface BootstrapSummary {
+  curve_slope: number;
+  curve_slope_se: number;
+  curve_refits: number;
+  logit_terms: Array<{ term: string; hold: number }>;
+  logit_refits: number;
+}
+
 /** Everything the dashboard needs: the board, the live set, and the model. */
 export interface RadarData {
   as_of: string;
@@ -396,6 +418,10 @@ export interface RadarData {
   backtest: BacktestRow[];
   odds_eval_random: OddsEval;
   odds_eval_temporal: OddsEval;
+  odds_eval_10fold: OddsEval;
+  odds_10fold_wins: number;
+  odds_ladder: OddsLadderRow[];
+  bootstrap: BootstrapSummary;
   odds_method: 'logit' | 'cohort';
   odds_record: OddsBand[];
   farm_scenario: FarmScenario;
@@ -1323,53 +1349,166 @@ export function oddsRecord(snapshot: Snapshot): OddsBand[] {
  *  with Lending as the reference, so seven dummies. */
 const LOGIT_FAMILIES = ['Trading', 'Yield', 'Staking', 'Bridge', 'RWA', 'Stablecoin', 'Other'];
 
+/** The continuous terms the richer logit carries, in ladder order: age,
+ *  size, chain count, the category's own launch share, 7-day growth —
+ *  and the control term, another row's growth, for the ladder's honesty
+ *  row. The board's model uses the first five; the control never prices
+ *  a row. */
+export const LOGIT_TERMS = ['age', 'tvl', 'chains', 'catshare', 'growth', 'control'] as const;
+export type LogitTerm = (typeof LOGIT_TERMS)[number];
+export const LOGIT_FULL_MASK: LogitTerm[] = ['age', 'tvl', 'chains', 'catshare', 'growth'];
+
+/** One dated protocol as a logit training row: the raw fields the
+ *  features derive from. The control is the next protocol's 7-day
+ *  growth in slug order (cyclic), set when the pool is built from the
+ *  whole dated set, so a train-half row keeps the same control. */
+export interface LogitPoolRow {
+  slug: string;
+  age: number | null;
+  tvl_usd: number;
+  chains: string[];
+  change_7d: number | null;
+  category: string | null;
+  launched: boolean;
+  control: number;
+}
+
+/** The standardisation of the six continuous logit features, the shrunk
+ *  category launch shares, and the medians for missing values — computed
+ *  from one fit pool, so a train-half fit never sees the test half's
+ *  rates. */
+export interface LogitStats {
+  mean: number[];
+  sd: number[];
+  catshare: Map<string, number>;
+  catshareGlobal: number;
+  medianGrowth: number;
+  medianAge: number;
+}
+
 /** A fitted logistic model for the launch chance: the coefficients, the
- *  feature means and scales, and the median age for undated rows. The
- *  features are the standardised log age, the standardised log TVL, and
- *  the seven family dummies. */
+ *  feature mask, the standardisation, and the median age for undated
+ *  rows. The features are the standardised log age, log TVL, log chain
+ *  count, category launch share and clipped 7-day growth, plus the seven
+ *  family dummies (Lending reference). */
 export interface LogitFit {
   beta: number[];
-  meanLogAge: number;
-  sdLogAge: number;
-  meanLogTvl: number;
-  sdLogTvl: number;
+  stats: LogitStats;
+  mask: LogitTerm[];
   medianAge: number;
   ageBeta: number;
 }
 
+/** A protocol as a logit row, with the control unset (0): the board's
+ *  full-mask fit never reads it. */
+export function logitRow(p: SnapshotProtocol, asOf: string, control = 0): LogitPoolRow {
+  return {
+    slug: p.slug,
+    age: ageDays(asOf, p.listed_at),
+    tvl_usd: p.tvl_usd,
+    chains: p.chains,
+    change_7d: p.change_7d,
+    category: p.category,
+    launched: hasLaunched(p),
+    control,
+  };
+}
+
+/** The clipped 7-day growth, in units of 100%: the field is in percent,
+ *  so it is divided by 100 before clipping to [-1, 2]. Null stays null
+ *  here; the caller fills it with the pool median. */
+export function growthValue(change7d: number | null): number | null {
+  if (change7d === null) return null;
+  return Math.max(-1, Math.min(2, change7d / 100));
+}
+
+/** The standardisation for one fit pool: means and scales of the six
+ *  continuous raw values, the shrunk category launch shares (k=10 toward
+ *  the pool's global dated launch rate), and the medians for missing
+ *  ages and growths. A zero scale reads 1, so a constant feature
+ *  contributes nothing instead of dividing by zero. */
+export function logitStats(pool: LogitPoolRow[]): LogitStats {
+  const rows = pool.filter((p) => p.age !== null);
+  const mean = (xs: number[]): number => (xs.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / xs.length);
+  const sdOf = (xs: number[], m: number): number => {
+    if (xs.length === 0) return 1;
+    const v = xs.reduce((a, b) => a + (b - m) * (b - m), 0) / xs.length;
+    const s = Math.sqrt(v);
+    return s > 0 ? s : 1;
+  };
+  const med = (xs: number[]): number => {
+    if (xs.length === 0) return 0;
+    const s = [...xs].sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)]!;
+  };
+  const ages = rows.map((p) => p.age!);
+  const medianAge = med(ages);
+  const growths = rows.map((p) => growthValue(p.change_7d)).filter((g): g is number => g !== null);
+  const medianGrowth = med(growths);
+  const launched = rows.filter((p) => p.launched).length;
+  const global = rows.length === 0 ? 0 : launched / rows.length;
+  const catshare = new Map<string, number>();
+  const byCat = new Map<string, { n: number; launched: number }>();
+  for (const p of rows) {
+    const key = p.category ?? 'Other';
+    const e = byCat.get(key) ?? { n: 0, launched: 0 };
+    e.n++;
+    if (p.launched) e.launched++;
+    byCat.set(key, e);
+  }
+  for (const [key, e] of byCat) catshare.set(key, (e.launched + 10 * global) / (e.n + 10));
+  const raw: number[][] = [[], [], [], [], [], []];
+  for (const p of rows) {
+    raw[0]!.push(Math.log1p(p.age!));
+    raw[1]!.push(Math.log(Math.max(1, p.tvl_usd)));
+    raw[2]!.push(Math.log1p(p.chains.length));
+    raw[3]!.push(catshare.get(p.category ?? 'Other') ?? global);
+    raw[4]!.push(growthValue(p.change_7d) ?? medianGrowth);
+    raw[5]!.push(p.control);
+  }
+  const means = raw.map((xs) => mean(xs));
+  const sds = raw.map((xs, i) => sdOf(xs, means[i]!));
+  return { mean: means, sd: sds, catshare, catshareGlobal: global, medianGrowth, medianAge };
+}
+
+/** One row's standardised continuous values, in LOGIT_TERMS order. */
+function logitRaw(row: LogitPoolRow, stats: LogitStats): number[] {
+  const age = row.age ?? stats.medianAge;
+  return [
+    (Math.log1p(age) - stats.mean[0]!) / stats.sd[0]!,
+    (Math.log(Math.max(1, row.tvl_usd)) - stats.mean[1]!) / stats.sd[1]!,
+    (Math.log1p(row.chains.length) - stats.mean[2]!) / stats.sd[2]!,
+    ((stats.catshare.get(row.category ?? 'Other') ?? stats.catshareGlobal) - stats.mean[3]!) / stats.sd[3]!,
+    ((growthValue(row.change_7d) ?? stats.medianGrowth) - stats.mean[4]!) / stats.sd[4]!,
+    (row.control - stats.mean[5]!) / stats.sd[5]!,
+  ];
+}
+
+/** One row's feature vector under a mask: intercept, the masked
+ *  standardised terms, then the seven family dummies. */
+function logitFeatures(row: LogitPoolRow, stats: LogitStats, mask: LogitTerm[]): number[] {
+  const raw = logitRaw(row, stats);
+  const f = [1];
+  for (const term of mask) f.push(raw[LOGIT_TERMS.indexOf(term)]!);
+  const fam = familyOf(row.category);
+  for (const name of LOGIT_FAMILIES) f.push(fam === name ? 1 : 0);
+  return f;
+}
+
 /** Fit the logistic launch model on a pool of dated protocols by
  *  iteratively reweighted least squares, with a small ridge for
- *  stability. Returns null when the pool is too thin or has no variance
- *  to learn from: no launched and no unlaunched rows, or a single age
- *  or TVL for every row. */
-export function fitLogit(
-  pool: Array<{ age: number | null; tvl_usd: number; category: string | null; launched: boolean }>,
-  medianAge: number,
-): LogitFit | null {
+ *  stability. The mask selects the continuous terms; the board uses the
+ *  full five, the ladder walks the cumulative masks. Returns null when
+ *  the pool is too thin or has no variance to learn from: no launched
+ *  and no unlaunched rows. */
+export function fitLogit(pool: LogitPoolRow[], mask: LogitTerm[] = LOGIT_FULL_MASK): LogitFit | null {
   const rows = pool.filter((p) => p.age !== null);
   if (rows.length < 20) return null;
   const launched = rows.filter((p) => p.launched).length;
   if (launched === 0 || launched === rows.length) return null;
-  const logAges = rows.map((p) => Math.log1p(p.age!));
-  const logTvls = rows.map((p) => Math.log(Math.max(1, p.tvl_usd)));
-  const mean = (xs: number[]): number => xs.reduce((a, b) => a + b, 0) / xs.length;
-  const sd = (xs: number[], m: number): number => {
-    const v = xs.reduce((a, b) => a + (b - m) * (b - m), 0) / xs.length;
-    return Math.sqrt(v);
-  };
-  const meanLogAge = mean(logAges);
-  const sdLogAge = sd(logAges, meanLogAge);
-  const meanLogTvl = mean(logTvls);
-  const sdLogTvl = sd(logTvls, meanLogTvl);
-  if (sdLogAge <= 0 || sdLogTvl <= 0) return null;
-  const k = 3 + LOGIT_FAMILIES.length;
-  const features = (p: { age: number | null; tvl_usd: number; category: string | null }): number[] => {
-    const age = p.age ?? medianAge;
-    const f = [1, (Math.log1p(age) - meanLogAge) / sdLogAge, (Math.log(Math.max(1, p.tvl_usd)) - meanLogTvl) / sdLogTvl];
-    const fam = familyOf(p.category);
-    for (const name of LOGIT_FAMILIES) f.push(fam === name ? 1 : 0);
-    return f;
-  };
+  const stats = logitStats(rows);
+  const k = 1 + mask.length + LOGIT_FAMILIES.length;
+  const features = (p: LogitPoolRow): number[] => logitFeatures(p, stats, mask);
   let beta = new Array<number>(k).fill(0);
   // Ten IRLS passes with a ridge of 1e-4 on the diagonal: enough for the
   // coefficients to settle on a pool this size, and the ridge keeps a
@@ -1394,7 +1533,8 @@ export function fitLogit(
     if (next === null) return null;
     beta = next;
   }
-  return { beta, meanLogAge, sdLogAge, meanLogTvl, sdLogTvl, medianAge, ageBeta: beta[1]! };
+  const ageIdx = mask.indexOf('age');
+  return { beta, stats, mask, medianAge: stats.medianAge, ageBeta: ageIdx < 0 ? 0 : beta[1 + ageIdx]! };
 }
 
 /** Solve a small dense linear system by Gaussian elimination with partial
@@ -1426,21 +1566,17 @@ function solveLinear(a: number[][], b: number[]): number[] | null {
 }
 
 /** The logistic fit's launch chance for one protocol, clamped to
- *  0.1%–99.9% and rounded to four decimals. */
+ *  0.1%–99.9% and rounded to four decimals. The control defaults to 0:
+ *  only the ladder's control row passes a real one, and the board's
+ *  full mask never reads it. */
 export function logitOdds(
   p: SnapshotProtocol,
   fit: LogitFit,
   asOf: string,
   quartiles: { q25: number; q75: number; q95: number; median_age: number },
+  control = 0,
 ): number {
-  const age = ageDays(asOf, p.listed_at) ?? fit.medianAge;
-  const f = [
-    1,
-    (Math.log1p(age) - fit.meanLogAge) / fit.sdLogAge,
-    (Math.log(Math.max(1, p.tvl_usd)) - fit.meanLogTvl) / fit.sdLogTvl,
-  ];
-  const fam = familyOf(p.category);
-  for (const name of LOGIT_FAMILIES) f.push(fam === name ? 1 : 0);
+  const f = logitFeatures(logitRow(p, asOf, control), fit.stats, fit.mask);
   let z = 0;
   for (let j = 0; j < f.length; j++) z += fit.beta[j]! * f[j]!;
   const prob = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
@@ -1459,31 +1595,62 @@ function fnv1a(text: string): number {
   return h;
 }
 
-/** The odds methods scored out of sample, on two splits. The random
- *  split halves the dated protocols by a hash of the slug, so the halves
- *  mix ages and cohorts; the temporal split trains on the older half and
- *  tests on the newer half, so its train has no young protocols and its
- *  young bands inherit the old cohort's rate — the temporal numbers are
- *  reported with that confound named, and the random split is the one
- *  the method choice rests on. Every method is scored on the same test
- *  set: the base rate (the test set's own launch share), the cohort
- *  rates, and the logistic fit. */
+/** The odds methods scored out of sample, on three splits, plus the
+ *  odds ladder. The random split halves the dated protocols by a hash of
+ *  the slug, so the halves mix ages and cohorts; the temporal split
+ *  trains on the older half and tests on the newer half, so its train
+ *  has no young protocols and its young bands inherit the old cohort's
+ *  rate — the temporal numbers are reported with that confound named,
+ *  and the random split is the one the method choice rests on. The
+ *  10-fold split folds by the same slug hash. The ladder adds one term
+ *  at a time on the random split, ending with a control term that must
+ *  not help. Every method is scored on the same test set: the base rate
+ *  (the test set's own launch share), the cohort rates, and the
+ *  logistic fit. */
 export function evalOdds(
   snapshot: Snapshot,
   quartiles: { q25: number; q75: number; q95: number; median_age: number },
-): { random: OddsEval; temporal: OddsEval; method: 'logit' | 'cohort'; fit: LogitFit | null } {
+): {
+  random: OddsEval;
+  temporal: OddsEval;
+  tenfold: OddsEval;
+  tenfoldWins: number;
+  ladder: OddsLadderRow[];
+  method: 'logit' | 'cohort';
+  fit: LogitFit | null;
+} {
   const dated = snapshot.protocols
     .filter((p) => p.listed_at !== null)
     .map((p) => ({ p, age: ageDays(snapshot.as_of, p.listed_at), launched: hasLaunched(p) }));
-  const score = (
+  // The control, keyed by slug: the next protocol's clipped 7-day growth
+  // in slug order (cyclic), so the ladder's last term carries another
+  // row's signal and must not improve the score.
+  const controlBySlug = new Map<string, number>();
+  {
+    const sorted = [...dated].sort((a, b) => (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+    const clipped = sorted.map((t) => growthValue(t.p.change_7d));
+    const present = clipped.filter((g): g is number => g !== null);
+    const med = present.length === 0 ? 0 : [...present].sort((a, b) => a - b)[Math.floor(present.length / 2)]!;
+    sorted.forEach((t, i) => controlBySlug.set(t.p.slug, clipped[(i + 1) % clipped.length]! ?? med));
+  }
+  const toPool = (t: (typeof dated)[number]): LogitPoolRow => ({
+    slug: t.p.slug,
+    age: t.age,
+    tvl_usd: t.p.tvl_usd,
+    chains: t.p.chains,
+    change_7d: t.p.change_7d,
+    category: t.p.category,
+    launched: t.launched,
+    control: controlBySlug.get(t.p.slug) ?? 0,
+  });
+  const round3 = (v: number): number => Math.round(v * 1000) / 1000;
+  const scoreRaw = (
     train: typeof dated,
     test: typeof dated,
-  ): OddsEval => {
+    mask: LogitTerm[],
+  ): { baseBrier: number; cohortBrier: number; logitBrier: number; baseRight: number; cohortRight: number; logitRight: number; n: number } => {
     const tables = computeOddsTablesFor(train.map((t) => t.p), snapshot.as_of);
-    const fit = fitLogit(
-      train.map((t) => ({ age: t.age, tvl_usd: t.p.tvl_usd, category: t.p.category, launched: t.launched })),
-      quartiles.median_age,
-    );
+    const fit = fitLogit(train.map(toPool), mask);
     const baseRate = test.length === 0 ? 0 : test.filter((t) => t.launched).length / test.length;
     let baseBrier = 0;
     let cohortBrier = 0;
@@ -1494,7 +1661,7 @@ export function evalOdds(
     for (const t of test) {
       const y = t.launched ? 1 : 0;
       const cohort = cohortOdds(t.p, tables, snapshot.as_of);
-      const logit = fit !== null ? logitOdds(t.p, fit, snapshot.as_of, quartiles) : baseRate;
+      const logit = fit !== null ? logitOdds(t.p, fit, snapshot.as_of, quartiles, toPool(t).control) : baseRate;
       baseBrier += (y - baseRate) * (y - baseRate);
       cohortBrier += (y - cohort) * (y - cohort);
       logitBrier += (y - logit) * (y - logit);
@@ -1502,35 +1669,152 @@ export function evalOdds(
       if ((cohort >= 0.5) === t.launched) cohortRight++;
       if ((logit >= 0.5) === t.launched) logitRight++;
     }
-    const n = test.length;
+    return { baseBrier, cohortBrier, logitBrier, baseRight, cohortRight, logitRight, n: test.length };
+  };
+  const score = (train: typeof dated, test: typeof dated, mask: LogitTerm[]): OddsEval => {
+    const r = scoreRaw(train, test, mask);
+    const n = r.n;
     return {
-      base_brier: n === 0 ? 0 : Math.round((baseBrier / n) * 1000) / 1000,
-      cohort_brier: n === 0 ? 0 : Math.round((cohortBrier / n) * 1000) / 1000,
-      logit_brier: n === 0 ? 0 : Math.round((logitBrier / n) * 1000) / 1000,
-      base_right: n === 0 ? 0 : Math.round((baseRight / n) * 1000) / 1000,
-      cohort_right: n === 0 ? 0 : Math.round((cohortRight / n) * 1000) / 1000,
-      logit_right: n === 0 ? 0 : Math.round((logitRight / n) * 1000) / 1000,
+      base_brier: n === 0 ? 0 : round3(r.baseBrier / n),
+      cohort_brier: n === 0 ? 0 : round3(r.cohortBrier / n),
+      logit_brier: n === 0 ? 0 : round3(r.logitBrier / n),
+      base_right: n === 0 ? 0 : round3(r.baseRight / n),
+      cohort_right: n === 0 ? 0 : round3(r.cohortRight / n),
+      logit_right: n === 0 ? 0 : round3(r.logitRight / n),
       test_n: n,
     };
   };
   // The random split: slug-hash halves, the same halves every run.
   const randomTrain = dated.filter((t) => fnv1a(t.p.slug) % 2 === 0);
   const randomTest = dated.filter((t) => fnv1a(t.p.slug) % 2 === 1);
-  const random = score(randomTrain, randomTest);
+  const random = score(randomTrain, randomTest, LOGIT_FULL_MASK);
   // The temporal split: the older half trains, the newer half is tested.
   const sorted = [...dated].sort((a, b) => (a.p.listed_at! < b.p.listed_at! ? -1 : a.p.listed_at! > b.p.listed_at! ? 1 : 0));
   const half = Math.floor(sorted.length / 2);
-  const temporal = score(sorted.slice(0, half), sorted.slice(half));
+  const temporal = score(sorted.slice(0, half), sorted.slice(half), LOGIT_FULL_MASK);
+  // The 10-fold split: slug-hash folds, each fold tested once, the Brier
+  // pooled over all test rows; wins count the folds where the logit beat
+  // the base rate.
+  let tenBase = 0;
+  let tenCohort = 0;
+  let tenLogit = 0;
+  let tenBaseRight = 0;
+  let tenCohortRight = 0;
+  let tenLogitRight = 0;
+  let tenN = 0;
+  let tenfoldWins = 0;
+  for (let f = 0; f < 10; f++) {
+    const test = dated.filter((t) => fnv1a(t.p.slug) % 10 === f);
+    const train = dated.filter((t) => fnv1a(t.p.slug) % 10 !== f);
+    const r = scoreRaw(train, test, LOGIT_FULL_MASK);
+    tenBase += r.baseBrier;
+    tenCohort += r.cohortBrier;
+    tenLogit += r.logitBrier;
+    tenBaseRight += r.baseRight;
+    tenCohortRight += r.cohortRight;
+    tenLogitRight += r.logitRight;
+    tenN += r.n;
+    if (r.n > 0 && r.logitBrier / r.n < r.baseBrier / r.n) tenfoldWins++;
+  }
+  const tenfold: OddsEval = {
+    base_brier: tenN === 0 ? 0 : round3(tenBase / tenN),
+    cohort_brier: tenN === 0 ? 0 : round3(tenCohort / tenN),
+    logit_brier: tenN === 0 ? 0 : round3(tenLogit / tenN),
+    base_right: tenN === 0 ? 0 : round3(tenBaseRight / tenN),
+    cohort_right: tenN === 0 ? 0 : round3(tenCohortRight / tenN),
+    logit_right: tenN === 0 ? 0 : round3(tenLogitRight / tenN),
+    test_n: tenN,
+  };
+  // The odds ladder: one term at a time on the random split, base rate
+  // first, the control last. The control is tested, not kept.
+  const ladderSpec: Array<{ term: string; mask: LogitTerm[]; kept: boolean }> = [
+    { term: 'Base rate', mask: [], kept: true },
+    { term: '+ age', mask: ['age'], kept: true },
+    { term: '+ TVL', mask: ['age', 'tvl'], kept: true },
+    { term: '+ chains', mask: ['age', 'tvl', 'chains'], kept: true },
+    { term: '+ cat. share', mask: ['age', 'tvl', 'chains', 'catshare'], kept: true },
+    { term: '+ 7d growth', mask: ['age', 'tvl', 'chains', 'catshare', 'growth'], kept: true },
+    { term: '+ control', mask: ['age', 'tvl', 'chains', 'catshare', 'growth', 'control'], kept: false },
+  ];
+  const ladder: OddsLadderRow[] = ladderSpec.map(({ term, mask, kept }) => {
+    if (mask.length === 0) return { term, brier: random.base_brier, right: random.base_right, kept };
+    const e = score(randomTrain, randomTest, mask);
+    return { term, brier: e.logit_brier, right: e.logit_right, kept };
+  });
   // The full-data fit, for the board: the logit is used only when it beat
   // the cohort rates on the random split and its age coefficient is
   // positive, so the odds rise with age.
-  const fullFit = fitLogit(
-    dated.map((t) => ({ age: t.age, tvl_usd: t.p.tvl_usd, category: t.p.category, launched: t.launched })),
-    quartiles.median_age,
-  );
+  const fullFit = fitLogit(dated.map(toPool), LOGIT_FULL_MASK);
   const method: 'logit' | 'cohort' =
     fullFit !== null && fullFit.ageBeta > 0 && random.logit_brier < random.cohort_brier ? 'logit' : 'cohort';
-  return { random, temporal, method, fit: method === 'logit' ? fullFit : null };
+  return { random, temporal, tenfold, tenfoldWins, ladder, method, fit: method === 'logit' ? fullFit : null };
+}
+
+/** A deterministic seeded generator (mulberry32): the bootstrap refits
+ *  draw the same resamples every run, so two runs write the same bytes. */
+export function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** The size curve's slope with its bootstrap standard error: 200 refits
+ *  on resampled tokened pools, the standard deviation of the refit
+ *  slopes. A degenerate resample still returns a slope and counts. */
+export function bootstrapCurve(pool: CleanTokened[], seed = 20261129): { slope: number; slope_se: number; refits: number } {
+  const rng = mulberry32(seed);
+  const slopes: number[] = [];
+  for (let i = 0; i < 200; i++) {
+    const sample = Array.from({ length: pool.length }, () => pool[Math.floor(rng() * pool.length)]!);
+    const c = fitSizeCurve(sample);
+    if (Number.isFinite(c.slope)) slopes.push(c.slope);
+  }
+  const n = slopes.length;
+  if (n === 0) return { slope: 0, slope_se: 0, refits: 0 };
+  const mean = slopes.reduce((a, b) => a + b, 0) / n;
+  const v = slopes.reduce((a, b) => a + (b - mean) * (b - mean), 0) / n;
+  return { slope: mean, slope_se: Math.sqrt(v), refits: n };
+}
+
+/** Each logit term's sign-hold: the share of 100 bootstrap refits (the
+ *  dated pool resampled with replacement, the full mask refitted) where
+ *  the coefficient keeps the full-fit sign. A refit that fails to
+ *  converge is skipped, never counted. */
+export function bootstrapLogit(
+  pool: LogitPoolRow[],
+  fit: LogitFit,
+  seed = 20261129,
+): { terms: Array<{ term: string; hold: number }>; refits: number } {
+  const rng = mulberry32(seed);
+  const terms = LOGIT_FULL_MASK;
+  const holds = terms.map(() => 0);
+  let refits = 0;
+  for (let i = 0; i < 100; i++) {
+    const sample = Array.from({ length: pool.length }, () => pool[Math.floor(rng() * pool.length)]!);
+    const refit = fitLogit(sample, LOGIT_FULL_MASK);
+    if (refit === null) continue;
+    refits++;
+    terms.forEach((_, j) => {
+      const full = fit.beta[1 + j]!;
+      const re = refit.beta[1 + j]!;
+      if ((full >= 0 && re >= 0) || (full < 0 && re < 0)) holds[j]!++;
+    });
+  }
+  return {
+    terms: terms.map((term, j) => ({ term, hold: refits === 0 ? 0 : Math.round((holds[j]! / refits) * 100) / 100 })),
+    refits,
+  };
+}
+
+/** The dated protocols as logit rows, control unset: the bootstrap and
+ *  the full fit read these; the ladder sets the control itself. */
+export function datedLogitPool(snapshot: Snapshot): LogitPoolRow[] {
+  return snapshot.protocols.filter((p) => p.listed_at !== null).map((p) => logitRow(p, snapshot.as_of));
 }
 
 /** The cohort rates for one pool of protocols: the global bands first, so
@@ -2089,6 +2373,21 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       mcap_usd: p.mcap_usd,
       ratio: Math.round((p.mcap_usd / p.tvl_usd) * 10000) / 10000,
     }));
+  // The bootstrap summaries, deterministic seeds: the curve's slope
+  // standard error over 200 refits, and each logit term's sign-hold over
+  // 100 refits. A rejected logit leaves the holds at zero.
+  const curveBoot = bootstrapCurve(cleanTokened(snapshot));
+  const logitBoot =
+    oddsEval.fit !== null
+      ? bootstrapLogit(datedLogitPool(snapshot), oddsEval.fit)
+      : { terms: LOGIT_FULL_MASK.map((term) => ({ term, hold: 0 })), refits: 0 };
+  const bootstrap: BootstrapSummary = {
+    curve_slope: backtestResult.curve.slope,
+    curve_slope_se: curveBoot.slope_se,
+    curve_refits: curveBoot.refits,
+    logit_terms: logitBoot.terms,
+    logit_refits: logitBoot.refits,
+  };
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -2099,6 +2398,10 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     backtest: backtestResult.backtest,
     odds_eval_random: oddsEval.random,
     odds_eval_temporal: oddsEval.temporal,
+    odds_eval_10fold: oddsEval.tenfold,
+    odds_10fold_wins: oddsEval.tenfoldWins,
+    odds_ladder: oddsEval.ladder,
+    bootstrap,
     odds_method: oddsEval.method,
     odds_record: oddsRecord(snapshot),
     farm_scenario: FARM_SCENARIO_DEFAULT,
